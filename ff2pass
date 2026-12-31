@@ -1,0 +1,755 @@
+#!/usr/bin/env python3
+"""ff2pass — sync Firefox logins.db into `pass`.
+
+Extracts the NSS AES-256 key ("as-logins-key") from a private temp copy of the
+profile's key4.db, decrypts JWE `secFields` entries from logins.db (A256GCM),
+and writes passff-compatible entries:
+    <password>
+    login: <username>
+    url: <origin>
+
+Idempotent: pushes to `pass` only when Firefox-side data changed since the last
+sync (or the pass entry is missing / differs on first adoption). Never prints
+secrets. Supports --watch to update continuously on changes.
+"""
+
+import argparse
+import base64
+import ctypes as ct
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from Crypto.Cipher import AES
+
+KEY_NAME = b"as-logins-key"
+STATE_PATH = Path.home() / ".local/share/ff2pass/state.json"
+API_TOKEN_PATH = Path.home() / ".config/ff2pass/api-token"
+PASS_STORE = Path(os.environ.get("PASSWORD_STORE_DIR", str(Path.home() / ".password-store")))
+
+# PKCS#11 / NSS constants
+CKM_AES_KEY_GEN = 0x1080
+CKM_AES_GCM = 0x1087
+CKM_AES_KEY_WRAP_KWP = 0x210B
+CKA_ENCRYPT = 0x104
+CKA_DECRYPT = 0x105
+SI_BUFFER = 0x1
+
+# Prototype list cached per process (each extraction runs in-process on a fresh
+# temp copy of key4.db and shuts NSS down cleanly afterwards).
+_NSS_LIB = None
+
+
+class SECItem(ct.Structure):
+    _fields_ = [("type", ct.c_uint), ("data", ct.c_char_p), ("len", ct.c_uint)]
+
+
+def _nss():
+    global _NSS_LIB
+    if _NSS_LIB is not None:
+        return _NSS_LIB
+    l = ct.CDLL("libnss3.so")
+    l.NSS_Init.restype = ct.c_int
+    l.NSS_Init.argtypes = [ct.c_char_p]
+    l.NSS_Shutdown.restype = ct.c_int
+    l.NSS_Shutdown.argtypes = []
+    l.PK11_GetInternalKeySlot.restype = ct.c_void_p
+    l.PK11_GetInternalKeySlot.argtypes = []
+    l.PK11_NeedLogin.restype = ct.c_int
+    l.PK11_NeedLogin.argtypes = [ct.c_void_p]
+    l.PK11_ListFixedKeysInSlot.restype = ct.c_void_p
+    l.PK11_ListFixedKeysInSlot.argtypes = [ct.c_void_p, ct.c_char_p, ct.c_void_p]
+    l.PK11_KeyGen.restype = ct.c_void_p
+    l.PK11_KeyGen.argtypes = [ct.c_void_p, ct.c_ulong, ct.c_void_p, ct.c_int, ct.c_void_p]
+    l.PK11_WrapSymKey.restype = ct.c_int
+    l.PK11_WrapSymKey.argtypes = [ct.c_ulong, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.POINTER(SECItem)]
+    l.PK11_UnwrapSymKey.restype = ct.c_void_p
+    l.PK11_UnwrapSymKey.argtypes = [
+        ct.c_void_p, ct.c_ulong, ct.c_void_p, ct.POINTER(SECItem), ct.c_ulong, ct.c_ulong, ct.c_int
+    ]
+    l.PK11_ExtractKeyValue.restype = ct.c_int
+    l.PK11_ExtractKeyValue.argtypes = [ct.c_void_p]
+    l.PK11_GetKeyData.restype = ct.POINTER(SECItem)
+    l.PK11_GetKeyData.argtypes = [ct.c_void_p]
+    _NSS_LIB = l
+    return l
+
+
+def _firefox_bases():
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return (xdg / "mozilla/firefox", Path.home() / ".mozilla/firefox")
+
+
+def _detect_default_profile():
+    """Find a Firefox profile with logins.db via profiles.ini (install default first)."""
+    import configparser
+
+    for base in _firefox_bases():
+        if not base.is_dir():
+            continue
+        ini = base / "profiles.ini"
+        names = []
+        if ini.is_file():
+            cp = configparser.ConfigParser()
+            try:
+                cp.read(ini)
+                for sec in cp.sections():
+                    if sec.lower().startswith("install"):
+                        d = cp[sec].get("Default", "").strip()
+                        if d:
+                            names.append(d)
+                # Prefer profiles flagged Default=1
+                for sec in cp.sections():
+                    if sec.lower().startswith("profile"):
+                        p = cp[sec].get("Path", "").strip()
+                        rel = cp[sec].get("IsRelative", "1") == "1"
+                        if p and cp[sec].get("Default", "0") == "1":
+                            names.insert(0, p)
+                        elif p:
+                            names.append(p)
+            except Exception:
+                pass
+        seen = set()
+        for n in names:
+            if n in seen:
+                continue
+            seen.add(n)
+            p = (base / n) if not os.path.isabs(n) else Path(n)
+            if (p / "logins.db").is_file():
+                return p.resolve()
+        # Last resort: any profile dir containing logins.db
+        for p in sorted(base.iterdir()):
+            if p.is_dir() and (p / "logins.db").is_file():
+                return p.resolve()
+    raise SystemExit("no Firefox profile with logins.db found; pass --profile PATH")
+
+
+def resolve_profile(arg):
+    if not arg:
+        return _detect_default_profile()
+    p = Path(arg).expanduser()
+    if p.is_dir():
+        return p.resolve()
+    for base in _firefox_bases():
+        cand = base / arg
+        if cand.is_dir():
+            return cand.resolve()
+    raise SystemExit(f"profile directory not found: {arg}")
+
+
+def copy_db_files(profile, dest, stem):
+    copied = []
+    for suffix in ("", "-wal", "-shm"):
+        src = profile / f"{stem}{suffix}"
+        if src.exists():
+            dst = Path(dest) / f"{stem}{suffix}"
+            shutil.copy2(src, dst)
+            copied.append(dst)
+    if not (Path(dest) / stem).exists():
+        raise RuntimeError(f"{stem} missing in profile {profile}")
+    return copied
+
+
+def extract_key(profile):
+    """Extract key in a short-lived child process (NSS cannot re-init in-process after shutdown).
+
+    Key travels only over an anonymous pipe in memory; never touches disk or stdout.
+    """
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r_fd)
+        code = 1
+        try:
+            key = _extract_key_nss(profile)
+            os.write(w_fd, key)
+            os.close(w_fd)
+            code = 0
+        except BaseException as e:
+            try:
+                msg = f"ff2pass key extraction error: {type(e).__name__}: {e}\n".encode()
+                os.write(2, msg)
+            except Exception:
+                pass
+        finally:
+            try:
+                os.close(w_fd)
+            except Exception:
+                pass
+            os._exit(code)
+
+    os.close(w_fd)
+    chunks = []
+    try:
+        while True:
+            b = os.read(r_fd, 64)
+            if not b:
+                break
+            chunks.append(b)
+    finally:
+        os.close(r_fd)
+        _, status = os.waitpid(pid, 0)
+    data = b"".join(chunks)
+    if status != 0 or len(data) != 32:
+        raise RuntimeError(f"NSS key extraction child failed (status={status}, len={len(data)})")
+    return data
+
+
+def _extract_key_nss(profile):
+    """Return 32-byte key as bytes (caller must not persist or print it)."""
+    l = _nss()
+    tmp = tempfile.mkdtemp(prefix=".ffk_")
+    key_buf = None
+    initialized = False
+    slot = None
+    try:
+        os.chmod(tmp, 0o700)
+        for name in ("key4.db", "key4.db-wal", "key4.db-shm", "cert9.db", "pkcs11.txt"):
+            src = profile / name
+            if src.exists():
+                shutil.copy2(src, Path(tmp) / name)
+        r = l.NSS_Init(tmp.encode())
+        if r != 0:
+            raise RuntimeError(f"NSS_Init failed ({r}); check profile key4.db/cert9.db/pkcs11.txt")
+        initialized = True
+        slot = l.PK11_GetInternalKeySlot()
+        if not slot:
+            raise RuntimeError("PK11_GetInternalKeySlot failed")
+        if l.PK11_NeedLogin(slot):
+            raise RuntimeError("NSS token is locked (primary/master password set); unlock in Firefox first")
+        h_key = l.PK11_ListFixedKeysInSlot(slot, KEY_NAME, None)
+        if not h_key:
+            raise RuntimeError(f"NSS key {KEY_NAME.decode()} not found in key4.db")
+
+        h_wrap = l.PK11_KeyGen(slot, CKM_AES_KEY_GEN, None, 16, None)
+        if not h_wrap:
+            raise RuntimeError("PK11_KeyGen(wrap) failed")
+        buf = ct.create_string_buffer(40)
+        wrapped = SECItem(type=SI_BUFFER, data=ct.cast(buf, ct.c_char_p), len=40)
+        if l.PK11_WrapSymKey(CKM_AES_KEY_WRAP_KWP, None, h_wrap, h_key, ct.byref(wrapped)) != 0:
+            raise RuntimeError("PK11_WrapSymKey failed")
+        h_un = l.PK11_UnwrapSymKey(
+            h_wrap, CKM_AES_KEY_WRAP_KWP, None, ct.byref(wrapped), CKM_AES_GCM, CKA_ENCRYPT | CKA_DECRYPT, 32
+        )
+        if not h_un:
+            raise RuntimeError("PK11_UnwrapSymKey failed")
+        if l.PK11_ExtractKeyValue(h_un) != 0:
+            raise RuntimeError("PK11_ExtractKeyValue failed")
+        kd = l.PK11_GetKeyData(h_un)
+        if not kd or kd.contents.len != 32:
+            raise RuntimeError("unexpected key length from NSS")
+        key_buf = bytearray(ct.string_at(kd.contents.data, 32))
+        return bytes(key_buf)
+    finally:
+        if key_buf is not None:
+            key_buf[:] = b"\x00" * len(key_buf)
+        if initialized:
+            l.NSS_Shutdown()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _b64d(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def decrypt_jwe(sec, key):
+    if isinstance(sec, bytes):
+        sec = sec.decode("ascii")
+    parts = sec.split(".")
+    if len(parts) == 5:
+        iv, ct_b, tag = _b64d(parts[2]), _b64d(parts[3]), _b64d(parts[4])
+    elif len(parts) == 4:
+        iv, ct_b, tag = _b64d(parts[1]), _b64d(parts[2]), _b64d(parts[3])
+    else:
+        raise ValueError(f"unexpected JWE segment count: {len(parts)}")
+    hdr = json.loads(_b64d(parts[0]))
+    if hdr.get("alg") != "dir" or hdr.get("enc") != "A256GCM":
+        raise ValueError(f"unsupported JWE alg/enc: {hdr.get('alg')}/{hdr.get('enc')}")
+    c = AES.new(key, AES.MODE_GCM, nonce=iv)
+    c.update(parts[0].encode("ascii"))
+    return c.decrypt_and_verify(ct_b, tag)
+
+
+def safe_seg(s, fallback):
+    s = (s or "").strip()
+    out = []
+    for ch in s:
+        cat = unicodedata.category(ch)
+        if ch in "/\\" or cat.startswith("C"):
+            out.append("_")
+        else:
+            out.append(ch)
+    s = "".join(out).lstrip(". ").rstrip(" ")
+    if not s or s in (".", ".."):
+        s = fallback
+    return s[:120]
+
+
+def read_entries(profile):
+    """Read & decrypt active logins; return (desired_map, stats).
+
+    desired_map: pass_entry (relative, without .gpg) -> dict(content, guid, origin, user)
+    Never logs plaintext secrets.
+    """
+    key = extract_key(profile)
+    tmp = tempfile.mkdtemp(prefix=".ffd_")
+    try:
+        os.chmod(tmp, 0o700)
+        copy_db_files(profile, tmp, "logins.db")
+        con = sqlite3.connect(os.path.join(tmp, "logins.db"))
+        rows = con.execute(
+            "SELECT guid, origin, httpRealm, timePasswordChanged, local_modified, id, secFields "
+            "FROM loginsL WHERE is_deleted = 0"
+        ).fetchall()
+        con.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    groups = {}
+    stats = {"active_rows": len(rows), "decrypt_errors": 0, "skipped_empty_pw": 0, "merged_dupes": 0}
+
+    for guid, origin, http_realm, tpc, lmod, row_id, sec in rows:
+        if not origin:
+            continue
+        netloc = urlsplit(origin).netloc or origin
+        try:
+            obj = json.loads(decrypt_jwe(sec, key))
+        except Exception as e:
+            stats["decrypt_errors"] += 1
+            print(f"warn: failed to decrypt entry on {netloc} ({type(e).__name__})", file=sys.stderr)
+            continue
+        user = obj.get("u") or ""
+        pw = obj.get("p") or ""
+        if not pw:
+            stats["skipped_empty_pw"] += 1
+            continue
+        host_seg = safe_seg(netloc, "unknown-host")
+        user_seg = safe_seg(user, f"_nouser-{str(guid)[:8]}")
+        rank = (tpc or 0, lmod or 0, row_id or 0)
+        key_g = (host_seg, user_seg)
+        item = (rank, origin, user, pw, str(guid))
+        if key_g not in groups or rank > groups[key_g][0]:
+            if key_g in groups:
+                stats["merged_dupes"] += 1
+            groups[key_g] = item
+        else:
+            stats["merged_dupes"] += 1
+
+    desired = {}
+    for (host_seg, user_seg), (_, origin, user, pw, guid) in groups.items():
+        entry = f"{host_seg}/{user_seg}"
+        content = f"{pw}\nlogin: {user}\nurl: {origin}\n"
+        host = urlsplit(origin).netloc or origin
+        desired[entry] = {
+            "content": content, "guid": guid, "origin": origin, "user": user,
+            "password": pw, "host": host,
+        }
+
+    # Wipe plaintext strings from local scope as best as Python allows (immutable strs are GC'd).
+    del key
+    return desired, stats
+
+
+def pass_path_for(prefix, rel):
+    return f"{prefix}/{rel}" if prefix else rel
+
+
+def pass_file_for(entry):
+    return PASS_STORE / f"{entry}.gpg"
+
+
+def pass_show(entry):
+    r = subprocess.run(["pass", "show", entry], capture_output=True)
+    if r.returncode != 0:
+        return None
+    # pass adds trailing newline normalization; compare stripped-newline equivalence separately
+    return r.stdout
+
+
+def pass_insert(entry, content):
+    r = subprocess.run(["pass", "insert", "-m", "-f", entry], input=content.encode("utf-8"), capture_output=True)
+    return r.returncode == 0
+
+
+def pass_rm(entry):
+    r = subprocess.run(["pass", "rm", "-f", entry], capture_output=True)
+    return r.returncode == 0
+
+
+def load_state(path):
+    try:
+        return json.loads(Path(path).read_text("utf-8"))
+    except Exception:
+        return {"version": 1, "stores": {}}
+
+
+def save_state(path, state):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    fd, tmp = tempfile.mkstemp(prefix=".state-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def sha256b(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def run_sync(profile, prefix, dry_run=False, verbose=False, prune=False, force=False, state_path=STATE_PATH):
+    desired, stats = read_entries(profile)
+    state = load_state(state_path)
+    store_key = f"{profile}::{prefix}"
+    st_entries = state.setdefault("stores", {}).setdefault(store_key, {})
+
+    counts = {"added": 0, "updated": 0, "unchanged": 0, "adopted": 0, "pruned": 0, "errors": 0}
+    desired_full = {}
+    for rel, d in desired.items():
+        full = pass_path_for(prefix, rel)
+        content_b = d["content"].encode("utf-8")
+        desired_full[full] = (sha256b(content_b.rstrip(b"\n")), content_b, d["guid"])
+
+    for full, (h, content_b, guid) in sorted(desired_full.items()):
+        prev = st_entries.get(full)
+        exists = pass_file_for(full).is_file()
+
+        # Fast path: Firefox-side content unchanged since last push and pass file still exists.
+        if not force and prev and prev.get("sha256") == h and exists:
+            counts["unchanged"] += 1
+            if verbose:
+                print(f"  = {full}")
+            continue
+
+        # First time we see this entry in state: check if pass already has identical content.
+        if not force and not prev and exists:
+            cur = pass_show(full)
+            if cur is not None and sha256b(cur.rstrip(b"\n")) == h:
+                counts["adopted"] += 1
+                st_entries[full] = {"sha256": h, "guid": guid}
+                if verbose:
+                    print(f"  ~ {full} (adopted, identical)")
+                continue
+
+        action = "update" if exists else "add"
+        if dry_run:
+            counts["updated" if exists else "added"] += 1
+            if verbose:
+                print(f"  {'~' if exists else '+'} {full} (dry-run {action})")
+            continue
+
+        if pass_insert(full, content_b.decode("utf-8")):
+            st_entries[full] = {"sha256": h, "guid": guid}
+            counts["updated" if exists else "added"] += 1
+            if verbose:
+                print(f"  {'~' if exists else '+'} {full} ({action})")
+        else:
+            counts["errors"] += 1
+            print(f"  ! {full} (pass insert FAILED)", file=sys.stderr)
+
+    # Prune only entries previously managed by this store and no longer present in Firefox.
+    if prune:
+        for full in sorted(list(st_entries.keys())):
+            if full in desired_full:
+                continue
+            # Do not delete if user modified the pass entry since our last sync.
+            cur = pass_show(full)
+            prev_h = st_entries[full].get("sha256")
+            if cur is not None and prev_h and sha256b(cur.rstrip(b"\n")) != prev_h:
+                if verbose:
+                    print(f"  ? {full} (modified in pass, prune skipped)")
+                continue
+            if dry_run:
+                counts["pruned"] += 1
+                st_entries.pop(full, None)
+                if verbose:
+                    print(f"  - {full} (dry-run prune)")
+                continue
+            if pass_rm(full):
+                st_entries.pop(full, None)
+                counts["pruned"] += 1
+                if verbose:
+                    print(f"  - {full} (pruned)")
+
+    if not dry_run:
+        save_state(state_path, state)
+
+    mode = "DRY-RUN " if dry_run else ""
+    print(
+        f"{mode}sync {profile.name} -> pass:{prefix or '/'} | "
+        f"added={counts['added']} updated={counts['updated']} unchanged={counts['unchanged']} "
+        f"adopted={counts['adopted']} pruned={counts['pruned']} errors={counts['errors']} "
+        f"(active_rows={stats['active_rows']}, skipped_empty_pw={stats['skipped_empty_pw']}, "
+        f"decrypt_errors={stats['decrypt_errors']})",
+        flush=True,
+    )
+    return 1 if counts["errors"] or stats["decrypt_errors"] else 0
+
+
+def db_fingerprint(profile):
+    h = hashlib.sha256()
+    try:
+        for name in ("logins.db", "logins.db-wal"):
+            p = profile / name
+            if p.exists():
+                h.update(name.encode())
+                with open(p, "rb") as f:
+                    while True:
+                        chunk = f.read(1 << 20)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def get_or_create_token(token_path=API_TOKEN_PATH):
+    token_path = Path(token_path)
+    try:
+        tok = token_path.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    except FileNotFoundError:
+        pass
+    token_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tok = secrets.token_urlsafe(32)
+    fd = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(tok + "\n")
+    os.chmod(token_path, 0o600)
+    return tok
+
+
+def serve(profile, port, token_path=API_TOKEN_PATH):
+    """Run a localhost-only HTTP API that answers credential requests on demand."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    token = get_or_create_token(token_path)
+    cache = {"fp": None, "ts": 0.0, "items": None}
+    lock = threading.Lock()
+
+    def load_items():
+        fp = db_fingerprint(profile)
+        now = time.time()
+        with lock:
+            if cache["items"] is not None and fp == cache["fp"] and now - cache["ts"] < 5.0:
+                return cache["items"]
+        desired, _ = read_entries(profile)
+        items = []
+        for d in desired.values():
+            items.append({
+                "host": d.get("host") or urlsplit(d["origin"]).netloc,
+                "login": d.get("user", ""),
+                "password": d.get("password", ""),
+                "url": d.get("origin", ""),
+            })
+        with lock:
+            cache.update(fp=fp, ts=time.time(), items=items)
+        return items
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            # log path only (query string may contain usernames); never headers
+            path = self.path.split("?", 1)[0]
+            code = args[1] if len(args) > 1 else "-"
+            sys.stderr.write(f"api {self.command} {path} -> {code}\n")
+
+        def _send(self, code, obj):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urlsplit(self.path)
+            if u.path == "/healthz":
+                return self._send(200, {"ok": True})
+            auth = self.headers.get("Authorization", "")
+            given = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            if not given or not hmac.compare_digest(given, token):
+                return self._send(401, {"ok": False, "error": "unauthorized"})
+            try:
+                items = load_items()
+            except Exception as e:
+                return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+            if u.path in ("/logins", "/login", "/hosts"):
+                qs = parse_qs(u.query)
+                host = (qs.get("host") or [""])[0].strip().lower()
+                url = (qs.get("url") or [""])[0].strip().lower()
+                q = (qs.get("q") or [""])[0].strip().lower()
+                if url:
+                    host = urlsplit(url).netloc.lower() or host
+
+                def match(it):
+                    h = it["host"].lower()
+                    if host and not (h == host or h.endswith("." + host)):
+                        return False
+                    if q and q not in h and q not in it["login"].lower():
+                        return False
+                    return True
+
+                res = [it for it in items if match(it)]
+                if u.path == "/hosts":
+                    hosts = sorted({it["host"] for it in res})
+                    return self._send(200, {"ok": True, "count": len(hosts), "hosts": hosts})
+                if u.path == "/login":
+                    res = res[:1]
+                return self._send(200, {"ok": True, "count": len(res), "logins": res})
+
+            return self._send(404, {"ok": False, "error": "not found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"ff2pass api listening on http://127.0.0.1:{port} profile={profile}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+def cli_get(profile, host, as_json=False, field=None, first=False):
+    """Print credentials for HOST directly from Firefox logins.db (no pass copy, no daemon)."""
+    desired, _ = read_entries(profile)
+    q = (urlsplit(host).netloc if "://" in host else host).lower()
+    items = []
+    for d in desired.values():
+        h = (d.get("host") or urlsplit(d["origin"]).netloc).lower()
+        if h == q or h.endswith("." + q):
+            items.append({"host": d["host"], "login": d["user"], "password": d["password"], "url": d["origin"]})
+    if first:
+        items = items[:1]
+    if as_json:
+        print(json.dumps(items, ensure_ascii=False))
+        return 0 if items else 1
+    if field:
+        for it in items:
+            print(it[field])
+        if not items:
+            print(f"no logins for {host}", file=sys.stderr)
+        return 0 if items else 1
+    if not items:
+        print(f"no logins for {host}", file=sys.stderr)
+        return 1
+    for i, it in enumerate(items):
+        if i:
+            print()
+        print(f"host: {it['host']}\nlogin: {it['login']}\npassword: {it['password']}\nurl: {it['url']}")
+    return 0
+
+
+def cli_hosts(profile):
+    desired, _ = read_entries(profile)
+    hosts = sorted({(d.get("host") or urlsplit(d["origin"]).netloc) for d in desired.values()})
+    for h in hosts:
+        print(h)
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("get", "hosts"):
+        sub, rest = argv[0], argv[1:]
+        sp = argparse.ArgumentParser(prog=f"ff2pass {sub}")
+        sp.add_argument("--profile", help="Profile directory, or profile dir name under ~/.config/mozilla/firefox")
+        if sub == "get":
+            sp.add_argument("host", help="Host or domain (e.g. ummalife.com)")
+            sp.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+            sp.add_argument("--field", choices=("host", "login", "password", "url"), help="Print one field only")
+            sp.add_argument("--first", action="store_true", help="Only first matching login")
+        sa = sp.parse_args(rest)
+        try:
+            profile = resolve_profile(sa.profile)
+            if sub == "hosts":
+                sys.exit(cli_hosts(profile))
+            sys.exit(cli_get(profile, sa.host, sa.json, sa.field, sa.first))
+        except Exception as e:
+            print(f"ff2pass {sub} error: {type(e).__name__}: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    ap = argparse.ArgumentParser(
+        description="Access Firefox logins.db on demand: CLI (get/hosts), optional local HTTP API (--serve), or sync to pass (--watch)."
+    )
+    ap.add_argument("--profile", help="Profile directory, or profile dir name under ~/.config/mozilla/firefox")
+    ap.add_argument("--prefix", default="firefox", help="pass subtree to write into (default: firefox; '' for root)")
+    ap.add_argument("--watch", nargs="?", const=5.0, type=float, metavar="SEC",
+                    help="Keep running and sync whenever logins.db changes (poll interval, default 5s)")
+    ap.add_argument("--serve", nargs="?", const=8765, type=int, metavar="PORT",
+                    help="Run local HTTP API on 127.0.0.1:PORT (default 8765) serving decrypted logins on demand")
+    ap.add_argument("--prune", action="store_true",
+                    help="Also remove pass entries previously synced by ff2pass that were deleted in Firefox")
+    ap.add_argument("--force", action="store_true", help="Re-push all entries even if unchanged since last sync")
+    ap.add_argument("--dry-run", action="store_true", help="Report what would change without writing to pass")
+    ap.add_argument("--state", default=str(STATE_PATH), help="Path to state JSON file")
+    ap.add_argument("-v", "--verbose", action="store_true", help="Print per-entry actions (paths only, no secrets)")
+    args = ap.parse_args()
+
+    profile = resolve_profile(args.profile)
+
+    if args.serve is not None:
+        serve(profile, args.serve)
+        sys.exit(0)
+
+    if not args.watch:
+        sys.exit(run_sync(profile, args.prefix, dry_run=args.dry_run, verbose=args.verbose,
+                          prune=args.prune, force=args.force, state_path=Path(args.state)))
+
+    stop = {"flag": False}
+
+    def _sig(_s, _f):
+        stop["flag"] = True
+
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+
+    interval = max(1.0, float(args.watch))
+    print(f"ff2pass watch started: profile={profile} prefix={args.prefix or '/'} interval={interval}s prune={args.prune}",
+          flush=True)
+
+    last_fp = None
+    while not stop["flag"]:
+        fp = db_fingerprint(profile)
+        if fp is not None and fp != last_fp:
+            try:
+                rc = run_sync(profile, args.prefix, dry_run=False, verbose=args.verbose,
+                              prune=args.prune, force=args.force, state_path=Path(args.state))
+                # Recompute baseline after sync so concurrent writes during sync trigger one more pass.
+                last_fp = db_fingerprint(profile) or fp
+            except Exception as e:
+                print(f"watch sync error: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                # Leave last_fp stale so next tick retries.
+        # Sleep in small slices for responsive SIGTERM
+        slept = 0.0
+        while slept < interval and not stop["flag"]:
+            time.sleep(min(0.5, interval - slept))
+            slept += 0.5
+
+    print("ff2pass watch stopped", flush=True)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
